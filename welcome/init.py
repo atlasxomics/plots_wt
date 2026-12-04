@@ -1,19 +1,32 @@
 import anndata
+import json
 import math
 import numpy as np
 import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
+import re
 import scanpy as sc
 import scipy.sparse as sp
+import tempfile
 
 
 from anndata import AnnData
+from datetime import datetime
 from pathlib import Path
 from plotly.subplots import make_subplots
 from scipy.cluster.hierarchy import leaves_list, linkage
 from scipy.spatial.distance import pdist
 from typing import Any, Dict, List, Optional
+
+from latch.account import Account
+from latch.ldata.path import LPath
+from latch.ldata.type import LatchPathError
+from latch.types import LatchFile
+
+from latch_cli.tinyrequests import post
+from latch_cli.utils import get_auth_header
+from latch_sdk_config.latch import config
 
 from lplots import palettes, submit_widget_state
 from lplots.reactive import Signal
@@ -29,6 +42,7 @@ from lplots.widgets.row import w_row
 from lplots.widgets.select import w_select
 from lplots.widgets.table import w_table
 from lplots.widgets.text import w_text_input, w_text_output
+from lplots.widgets.workflow import w_workflow
 
 w_text_output(content="# **AnnData H5AD Viewer**")
 w_text_output(content="""
@@ -104,6 +118,16 @@ if "choose_subset_signal" not in globals():
     choose_subset_signal = Signal(False)
 if "refresh_h5_signal" not in globals():
     refresh_h5_signal = Signal(False)
+# Compare tab: confirmed groups -> uploaded config -> launched execution ->
+# loaded results.
+if "choose_group_signal" not in globals():
+    choose_group_signal = Signal(False)
+if "barcodes_signal" not in globals():
+    barcodes_signal = Signal(False)
+if "wf_exe_signal" not in globals():
+    wf_exe_signal = Signal(False)
+if "wf_results_signal" not in globals():
+    wf_results_signal = Signal(False)
 
 na_keys = ['barcode', 'on_off', 'row', 'col', 'xcor', 'ycor', 'score']
 
@@ -1056,3 +1080,327 @@ def compute_cluster_marker_heatmap_from_degs(
 
     heatmap_values = mean_expr.loc[cluster_order, ordered_genes].astype(float)
     return cluster_marker_zscore_heatmap(heatmap_values)
+
+
+# Compare workflow (compare_wt) --------------------------------------------
+
+# Launched from the compare tab. After `latch register` of a new compare_wt
+# version, set its version string here to pin it; None launches the latest
+# registered version.
+COMPARE_WT_WF_NAME = "wf.__init__.compare_wt_workflow"
+COMPARE_WT_WF_VERSION = None
+COMPARE_OUTS_ROOT = "latch:///compare_outs"
+COMPARE_SAMPLE_KEY = "sample"
+COMPARE_GROUP_KEYS = ("cluster", "condition", "sample")
+COMPARE_DEFAULTS = {
+    "padj_cutoff": 0.05,
+    "lfc_cutoff": 0.5,
+    "lfc_shrink": True,
+    "min_cells": 10,
+    "min_gene_counts": 10,
+}
+COMPARE_SIG_COLORS = {
+    "GroupA": "#c0392b",
+    "GroupB": "#2471a3",
+    "Not significant": "#b3b3b3",
+}
+
+
+def compare_filter_mask(
+    adata: anndata.AnnData, filters: Dict[str, List[str]]
+) -> np.ndarray:
+    """Cells matching every non-empty {obs column: [values]} filter."""
+    mask = np.ones(adata.n_obs, dtype=bool)
+    for key, values in filters.items():
+        if not values:
+            continue
+        mask &= (
+            adata.obs[key].astype(str).isin([str(v) for v in values]).to_numpy()
+        )
+    return mask
+
+
+def compare_group_label(filters: Dict[str, List[str]]) -> str:
+    """Readable description of a group, e.g. 'cluster=C1|C2; condition=ctrl'."""
+    parts = [
+        f"{key}={'|'.join(map(str, values))}"
+        for key, values in filters.items() if values
+    ]
+    return "; ".join(parts) if parts else "all cells"
+
+
+def compare_pseudobulk_preview(
+    adata: anndata.AnnData,
+    mask_a: np.ndarray,
+    mask_b: np.ndarray,
+    min_cells: int,
+    sample_key: str = COMPARE_SAMPLE_KEY,
+):
+    """Cells per sample in each group and the test compare_wt will run.
+
+    Mirrors compare_wt: a sample contributes a pseudobulk to a group only with
+    at least min_cells cells there, and PyDESeq2 needs 2 or more pseudobulks
+    per group; otherwise the workflow falls back to an exploratory Wilcoxon.
+    """
+    samples = adata.obs[sample_key].astype(str)
+    table = pd.DataFrame({
+        "GroupA cells": samples[mask_a].value_counts(),
+        "GroupB cells": samples[mask_b].value_counts(),
+    }).fillna(0).astype(int)
+    table.index.name = sample_key
+    n_a = int((table["GroupA cells"] >= min_cells).sum())
+    n_b = int((table["GroupB cells"] >= min_cells).sum())
+    method = "pydeseq2" if min(n_a, n_b) >= 2 else "wilcoxon_exploratory"
+    return table.reset_index(), n_a, n_b, method
+
+
+def compare_lpath_exists(path: LPath) -> bool:
+    try:
+        return path.exists()
+    except AttributeError:  # older latch SDKs have no LPath.exists
+        try:
+            path.is_dir()
+            return True
+        except LatchPathError:
+            return False
+    except LatchPathError:
+        return False
+
+
+def compare_counts_file(adata_obj: anndata.AnnData, adata_lpath) -> Optional[LPath]:
+    """The .h5ad to send to compare_wt, which needs raw counts in
+    layers['counts'].
+
+    The loaded file is used when it has them (combined.h5ad, and
+    combined_sm.h5ad from optimize_wt >= v0.2.1). For an older _sm file
+    without counts, the full sibling object (combined.h5ad) is used.
+    """
+    if adata_lpath is None:
+        return None
+    if "counts" in adata_obj.layers:
+        return adata_lpath
+    name = adata_lpath.name()
+    if name.endswith("_sm.h5ad"):
+        sibling = LPath(
+            f"{adata_lpath.path.rsplit('/', 1)[0]}/{name[:-len('_sm.h5ad')]}.h5ad"
+        )
+        if compare_lpath_exists(sibling):
+            return sibling
+    return None
+
+
+def compare_load_results(res: LPath) -> Dict[str, Any]:
+    """Download a compare_wt output folder (compare_outs/<project_name>).
+
+    Returns {"all_genes", "marker_genes", "pseudobulk_metadata", "summary",
+    "path"}; raises FileNotFoundError / ValueError when the folder is not a
+    compare_wt result.
+    """
+    contents = {p.name(): p for p in res.iterdir()}
+    if "gene_results" not in contents:
+        raise FileNotFoundError(f"No gene_results folder in {res.path}.")
+    gene_files = {p.name(): p for p in contents["gene_results"].iterdir()}
+
+    local_dir = Path("compare_results") / re.sub(
+        r"[^A-Za-z0-9._-]+", "_", res.name() or "results"
+    )
+    local_dir.mkdir(parents=True, exist_ok=True)
+
+    out: Dict[str, Any] = {"path": res.path, "summary": {}}
+    for key in ("all_genes", "marker_genes", "pseudobulk_metadata"):
+        fname = f"{key}.csv"
+        if fname in gene_files:
+            local = local_dir / fname
+            # No cache: a rerun with the same project name overwrites outputs.
+            gene_files[fname].download(local)
+            out[key] = pd.read_csv(local)
+
+    if "all_genes" not in out:
+        raise FileNotFoundError(f"No gene_results/all_genes.csv in {res.path}.")
+    if "method" not in out["all_genes"].columns:
+        raise ValueError(
+            f"{res.path} looks like a scATAC compare clusters result, not a "
+            "compare_wt (gene expression) result."
+        )
+    if "Log2FC_unshrunk" not in out["all_genes"].columns:
+        out["all_genes"]["Log2FC_unshrunk"] = out["all_genes"]["Log2FC"]
+
+    if "run_summary.json" in contents:
+        local = local_dir / "run_summary.json"
+        contents["run_summary.json"].download(local)
+        with open(local) as f:
+            out["summary"] = json.load(f)
+    return out
+
+
+def compare_significance(
+    df: pd.DataFrame, padj_cutoff: float, lfc_cutoff: float, group: str
+) -> pd.Series:
+    """'<group>' / '<other group>' / 'Not significant' for each row.
+
+    Same rule as compare_wt: FDR below the cutoff and |unshrunk log2FC| at or
+    above the cutoff. Rows are from the point of view of `group`, so a
+    positive fold change is up in `group`.
+    """
+    other = "GroupB" if group == "GroupA" else "GroupA"
+    lfc = df["Log2FC_unshrunk"].fillna(df["Log2FC"])
+    sig = (df["FDR"] < padj_cutoff) & (lfc.abs() >= lfc_cutoff)
+    return pd.Series(
+        np.where(sig, np.where(lfc > 0, group, other), "Not significant"),
+        index=df.index,
+    )
+
+
+def compare_plot_df(df: pd.DataFrame) -> pd.DataFrame:
+    """Rows with a test result; FDR of 0 floored so -log10 stays finite."""
+    out = df.dropna(subset=["FDR", "Log2FC"]).copy()
+    positive = out.loc[out["FDR"] > 0, "FDR"]
+    floor = positive.min() if len(positive) else 1e-300
+    out["FDR"] = out["FDR"].clip(lower=floor)
+    out["-log10FDR"] = -np.log10(out["FDR"])
+    return out
+
+
+def compare_volcano(
+    df: pd.DataFrame,
+    padj_cutoff: float,
+    lfc_cutoff: float,
+    group: str,
+    group_labels: Dict[str, str],
+    n_labels: int = 10,
+) -> go.Figure:
+    """Volcano with x = unshrunk log2FC, the value the cutoff applies to."""
+    sig = compare_significance(df, padj_cutoff, lfc_cutoff, group)
+    x = df["Log2FC_unshrunk"].fillna(df["Log2FC"])
+    fig = go.Figure()
+    for label in ("Not significant", "GroupB", "GroupA"):
+        m = sig == label
+        name = (
+            f"Up in {group_labels.get(label, label)} ({int(m.sum())})"
+            if label != "Not significant" else f"Not significant ({int(m.sum())})"
+        )
+        fig.add_trace(go.Scattergl(
+            x=x[m], y=df.loc[m, "-log10FDR"], mode="markers", name=name,
+            marker=dict(size=5, color=COMPARE_SIG_COLORS[label]),
+            text=df.loc[m, "name"], customdata=df.loc[m, ["Log2FC", "FDR"]],
+            hovertemplate=(
+                "<b>%{text}</b><br>log2FC (unshrunk): %{x:.2f}<br>"
+                "log2FC (shrunk): %{customdata[0]:.2f}<br>"
+                "FDR: %{customdata[1]:.2e}<extra></extra>"
+            ),
+        ))
+    top = df[sig != "Not significant"].nsmallest(n_labels, "FDR")
+    for i, row in enumerate(top.itertuples()):
+        fig.add_annotation(
+            x=x[row.Index], y=df.at[row.Index, "-log10FDR"], text=str(row.name),
+            showarrow=True, arrowhead=2, ax=0, ay=-30 if i % 2 == 0 else 30,
+            font=dict(size=10),
+        )
+    fig.add_hline(y=-np.log10(padj_cutoff), line_dash="dash", line_color="grey")
+    fig.add_vline(x=-lfc_cutoff, line_dash="dash", line_color="grey")
+    fig.add_vline(x=lfc_cutoff, line_dash="dash", line_color="grey")
+    other = "GroupB" if group == "GroupA" else "GroupA"
+    fig.update_layout(
+        title="Volcano",
+        xaxis_title=f"log2 fold change, unshrunk ({group} / {other})",
+        yaxis_title="-log10(FDR)",
+        template="plotly_white",
+        legend=dict(orientation="h", y=-0.15),
+    )
+    return fig
+
+
+def compare_ma(
+    df: pd.DataFrame,
+    padj_cutoff: float,
+    lfc_cutoff: float,
+    group: str,
+    group_labels: Dict[str, str],
+    n_labels: int = 10,
+) -> Optional[go.Figure]:
+    """MA plot (log10 baseMean vs shrunk log2FC); None without baseMean,
+    e.g. for exploratory Wilcoxon results."""
+    if "baseMean" not in df.columns:
+        return None
+    d = df[df["baseMean"] > 0]
+    if d.empty:
+        return None
+    sig = compare_significance(d, padj_cutoff, lfc_cutoff, group)
+    x = np.log10(d["baseMean"])
+    fig = go.Figure()
+    for label in ("Not significant", "GroupB", "GroupA"):
+        m = sig == label
+        name = (
+            f"Up in {group_labels.get(label, label)} ({int(m.sum())})"
+            if label != "Not significant" else f"Not significant ({int(m.sum())})"
+        )
+        fig.add_trace(go.Scattergl(
+            x=x[m], y=d.loc[m, "Log2FC"], mode="markers", name=name,
+            marker=dict(size=5, color=COMPARE_SIG_COLORS[label]),
+            text=d.loc[m, "name"], customdata=d.loc[m, ["baseMean", "FDR"]],
+            hovertemplate=(
+                "<b>%{text}</b><br>baseMean: %{customdata[0]:.1f}<br>"
+                "log2FC: %{y:.2f}<br>FDR: %{customdata[1]:.2e}<extra></extra>"
+            ),
+        ))
+    top = d[sig != "Not significant"].nsmallest(n_labels, "FDR")
+    for i, row in enumerate(top.itertuples()):
+        fig.add_annotation(
+            x=x[row.Index], y=row.Log2FC, text=str(row.name), showarrow=True,
+            arrowhead=2, ax=0, ay=-30 if i % 2 == 0 else 30, font=dict(size=10),
+        )
+    fig.add_hline(y=0, line_color="black", line_width=1)
+    other = "GroupB" if group == "GroupA" else "GroupA"
+    fig.update_layout(
+        title="MA plot",
+        xaxis_title="log10 mean of normalized counts (baseMean)",
+        yaxis_title=f"log2 fold change ({group} / {other})",
+        template="plotly_white",
+        legend=dict(orientation="h", y=-0.15),
+    )
+    return fig
+
+
+def plot_ranked_feature_plotly(
+    df: pd.DataFrame,
+    y_col: str,
+    label_col: str,
+    color_col: Optional[str] = None,
+    n_labels: int = 5,
+    colorscale: str = "PuBu_r",
+    marker_size: int = 6,
+    title: Optional[str] = None,
+) -> go.Figure:
+    """Features ranked by y_col (high to low) with the top and bottom
+    n_labels labelled; colored by color_col. Adapted from plots_epigenome."""
+    d = df.copy()
+    d["rank"] = d[y_col].rank(method="first", ascending=False)
+    ccol = color_col or y_col
+    fig = go.Figure(go.Scattergl(
+        x=d["rank"], y=d[y_col].astype(float), mode="markers", showlegend=False,
+        marker=dict(
+            size=marker_size, color=d[ccol].astype(float),
+            colorscale=colorscale, showscale=True, opacity=0.8,
+            colorbar=dict(title=ccol),
+        ),
+        customdata=d[label_col].astype(str).values,
+        hovertemplate=(
+            f"rank: %{{x}}<br>{y_col}: %{{y:.3g}}<br>%{{customdata}}<br>"
+            f"{ccol}: %{{marker.color:.3g}}<extra></extra>"
+        ),
+    ))
+    d = d.sort_values(y_col, ascending=False)
+    label_rows = pd.concat([d.head(n_labels), d.tail(n_labels)]).drop_duplicates()
+    for i, (_, row) in enumerate(label_rows.iterrows()):
+        fig.add_annotation(
+            x=row["rank"], y=row[y_col], text=str(row[label_col]),
+            showarrow=True, arrowhead=2, ax=40 if i % 2 == 0 else -40, ay=10,
+            font=dict(size=10), bgcolor="rgba(255, 255, 255, 0.7)",
+        )
+    fig.update_layout(
+        title=title or "",
+        xaxis_title="Rank",
+        yaxis_title=y_col,
+        template="plotly_white",
+    )
+    return fig
