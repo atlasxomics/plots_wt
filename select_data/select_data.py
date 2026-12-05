@@ -197,6 +197,14 @@ if data_path.value is not None:
   choose_subset_signal(False)
   refresh_h5_signal(False)
 
+  # Compare tab state: a new object invalidates groups, launches and results.
+  compare_config_path = None
+  compare_results = None
+  choose_group_signal(False)
+  barcodes_signal(False)
+  wf_exe_signal(False)
+  wf_results_signal(False)
+
   new_data_signal(True)
 else:
   # Reset dynamic globals when no data path is selected.
@@ -207,5 +215,12 @@ else:
   filtered_groups = {}
   choose_subset_signal(False)
   refresh_h5_signal(False)
+
+  compare_config_path = None
+  compare_results = None
+  choose_group_signal(False)
+  barcodes_signal(False)
+  wf_exe_signal(False)
+  wf_results_signal(False)
 
   new_data_signal(True)
