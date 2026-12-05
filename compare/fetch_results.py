@@ -8,23 +8,26 @@ if adata_g is None:
 
 
 def compare_show_loaded(res_path):
-  """Load a compare_wt output folder into compare_results and notify."""
-  global compare_results
+  """Load a compare_wt output folder; return its results or None.
+
+  The caller assigns the return value to compare_results at cell level.
+  Plots keeps cell globals as signals, and `global x; x = ...` inside a
+  function bypasses that, so later reads of x fail with
+  "'dict' object has no attribute 'sample'".
+  """
   try:
-    compare_results = compare_load_results(res_path)
+    loaded = compare_load_results(res_path)
   except (FileNotFoundError, ValueError, LatchPathError) as e:
-    compare_results = None
     w_text_output(content=str(e), appearance={"message_box": "warning"})
     submit_widget_state()
     wf_results_signal(False)
-    return
+    return None
   w_text_output(
-    content=f"Loaded results from `{compare_results['path']}`.",
+    content=f"Loaded results from `{loaded['path']}`.",
     appearance={"message_box": "success"}
   )
   submit_widget_state()
-  # A fresh value each load so the results cell redraws.
-  wf_results_signal(datetime.now().isoformat())
+  return loaded
 
 
 load_compare_box = w_checkbox(
@@ -67,7 +70,10 @@ if not load_compare_box.value:
         submit_widget_state()
 
       if status == "SUCCEEDED":
-        compare_show_loaded(LPath(f"{COMPARE_OUTS_ROOT}/{launched_project_name}"))
+        compare_results = compare_show_loaded(LPath(f"{COMPARE_OUTS_ROOT}/{launched_project_name}"))
+        if compare_results is not None:
+          # A fresh value each load so the results cell redraws.
+          wf_results_signal(datetime.now().isoformat())
 
       elif status in ["ABORTED", "FAILED"]:
         w_text_output(
@@ -123,4 +129,7 @@ else:
       )
       submit_widget_state()
     else:
-      compare_show_loaded(compare_path.value)
+      compare_results = compare_show_loaded(compare_path.value)
+      if compare_results is not None:
+        # A fresh value each load so the results cell redraws.
+        wf_results_signal(datetime.now().isoformat())
