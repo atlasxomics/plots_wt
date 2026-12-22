@@ -28,7 +28,7 @@ categorical_palette = w_select(
     }
 )
 
-prop_groups = get_groupable_obs_keys(adata_g)
+prop_groups = get_groupable_obs_keys(adata_g, include_singletons=True)
 
 if not prop_groups:
     w_text_output(
@@ -41,18 +41,11 @@ if not prop_groups:
     submit_widget_state()
     exit()
 
-if len(prop_groups) < 2:
-    w_text_output(
-        content=(
-            "Proportion plotting requires at least two low-cardinality "
-            "categorical metadata columns."
-        ),
-        appearance={"message_box": "warning"}
-    )
-    submit_widget_state()
-    exit()
+all_cells_group = "All cells"
+while all_cells_group in prop_groups:
+    all_cells_group += " (combined)"
 
-default_group_by = choose_group_default(
+default_group_by = all_cells_group if len(prop_groups) == 1 else choose_group_default(
     prop_groups,
     preferred=("condition", "sample", "cluster"),
 )
@@ -76,10 +69,10 @@ if default_group_by is None or default_stack_by is None:
 group_by = w_select(
     label="group by",
     default=default_group_by,
-    options=tuple(prop_groups),
+    options=(all_cells_group, *prop_groups),
     appearance={
         "detail": "categorical obs",
-        "help_text": "Select group to display on x-axis."
+        "help_text": "Select a group for the x-axis, or All cells for a single combined bar."
     }
 )
 
@@ -104,7 +97,10 @@ return_type = w_select(
 prop_row = w_row(items=[group_by, stack_by, return_type, categorical_palette])
 
 stacked_df = create_proportion_dataframe(
-    adata_g, group_by.value, stack_by.value, return_type=return_type.value
+    adata_g,
+    None if group_by.value == all_cells_group else group_by.value,
+    stack_by.value,
+    return_type=return_type.value,
 )
 
 stack_categories = sort_group_categories(stacked_df["stack_by"].unique().tolist())

@@ -116,8 +116,14 @@ adata_g = None
 def create_proportion_dataframe(
     adata, group_by, stack_by, return_type="proportion"
 ):
-    """Create a DataFrame for stacked count/proportion plots."""
-    count_df = pd.crosstab(adata.obs[group_by], adata.obs[stack_by])
+    """Create stacked counts/proportions; group_by=None combines all cells."""
+    groups = (
+        pd.Series("All cells", index=adata.obs.index)
+        if group_by is None else adata.obs[group_by]
+    )
+    count_df = pd.crosstab(groups, adata.obs[stack_by])
+    count_df.index.name = "group_by"
+    count_df.columns.name = "stack_by"
 
     if return_type == "proportion":
         result_df = count_df.div(count_df.sum(axis=1), axis=0)
@@ -127,9 +133,9 @@ def create_proportion_dataframe(
         raise ValueError("Invalid return_type. Use 'proportion' or 'counts'.")
 
     long_df = result_df.reset_index().melt(
-      id_vars=group_by,
+      id_vars="group_by",
       value_name="value",
-      var_name=stack_by
+      var_name="stack_by"
     )
     long_df.columns = ["group_by", "stack_by", "value"]
 
@@ -302,12 +308,16 @@ def get_groupable_obs_keys(
     adata: anndata.AnnData,
     *,
     max_categories: int = MAX_PLOT_CATEGORIES,
+    include_singletons: bool = False,
 ) -> List[str]:
     """Return categorical obs columns that should be safe to plot/group by."""
     return [
         row["key"]
         for row in get_obs_category_summary(adata)
-        if row["plot_ok"] and row["n_unique"] <= max_categories
+        if (
+            row["plot_ok"]
+            or (include_singletons and not row["is_id_like"] and row["n_unique"] == 1)
+        ) and row["n_unique"] <= max_categories
     ]
 
 
